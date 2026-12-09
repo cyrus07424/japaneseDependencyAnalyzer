@@ -2,13 +2,33 @@
 // Extracts Who, What, When, Where, Why, How elements from morphological analysis results
 
 import { MorphemeToken, DependencyRelation, Chunk, ChunkDependency, FiveW1HElement, FiveW1HResult } from './types';
+import { DependencyParser } from './dependency-parser';
+
+const PLACE_HINTS = [
+  '教室', '学校', '駅', '公園', '店', '家', '会社', '病院', '図書館', '海',
+  '山', '川', '空', '国', '市', '町', '村', '県', '都', '府', '区', '部屋',
+  '台所', 'キッチン', '庭', '道', '橋', '港', '空港', '大学', '高校', '中学',
+  '小学', '食堂', 'レストラン', 'カフェ', 'ホテル', '旅館', '温泉', '寺',
+  '神社', '城', '島', '湖', '森', '林', '畑', '田んぼ', '工場', '事務所',
+];
+
+const TIME_ADVERBS = new Set([
+  'いつも', 'たまに', 'よく', 'すぐ', 'もう', 'まだ', 'さっき', 'これから',
+  'やっと', 'ようやく', 'そろそろ', 'まもなく', 'いつ', 'ときどき', '時々',
+  '毎日', '毎朝', '毎晩', '毎年',
+]);
+
+const FREQUENCY_ADVERBS = new Set(['いつも', 'よく', 'たまに', '時々', 'ときどき', '毎日', '毎朝', '毎晩']);
 
 export class FiveW1HAnalyzer {
-  
+  private parser = new DependencyParser();
+
   /**
    * Analyze 5W1H elements using chunk-level dependency information.
-   * When chunks/chunkDependencies are provided the analysis is more accurate
-   * because it operates on bunsetsu (文節) units as CaboCha would produce them.
+   * When chunks/chunkDependencies are provided the analysis operates on
+   * bunsetsu (文節) units and uses the dependency tree to expand noun
+   * phrases (連体修飾) and subordinate clauses (理由節), as CaboCha output
+   * allows.
    */
   analyze(
     morphemes: MorphemeToken[],
@@ -26,12 +46,13 @@ export class FiveW1HAnalyzer {
     };
 
     if (chunks && chunks.length > 0) {
-      result.who   = this.extractWhoFromChunks(morphemes, chunks);
-      result.what  = this.extractWhatFromChunks(morphemes, chunks);
-      result.when  = this.extractWhenFromChunks(morphemes, chunks);
-      result.where = this.extractWhereFromChunks(morphemes, chunks);
-      result.why   = this.extractWhyFromChunks(morphemes, chunks);
-      result.how   = this.extractHowFromChunks(morphemes, chunks);
+      const deps = chunkDependencies ?? [];
+      result.who   = this.dedupe(this.extractWhoFromChunks(morphemes, chunks, deps));
+      result.what  = this.dedupe(this.extractWhatFromChunks(morphemes, chunks, deps));
+      result.when  = this.dedupe(this.extractWhenFromChunks(morphemes, chunks));
+      result.where = this.dedupe(this.extractWhereFromChunks(morphemes, chunks));
+      result.why   = this.dedupe(this.extractWhyFromChunks(morphemes, chunks, deps));
+      result.how   = this.dedupe(this.extractHowFromChunks(morphemes, chunks, deps));
     } else {
       // Fallback: morpheme-level analysis
       result.who   = this.extractWho(morphemes, dependencies);
@@ -46,55 +67,155 @@ export class FiveW1HAnalyzer {
   }
 
   // -----------------------------------------------------------------------
+  // Shared chunk helpers
+  // -----------------------------------------------------------------------
+
+  private chunkSurface(morphemes: MorphemeToken[], chunk: Chunk): string {
+    return chunk.morphemeIndices.map(i => morphemes[i].surface_form).join('');
+  }
+
+  /** chunkIndex → indices of chunks that directly depend on it */
+  private dependentsMap(deps: ChunkDependency[]): Map<number, number[]> {
+    const map = new Map<number, number[]>();
+    for (const d of deps) {
+      const list = map.get(d.toChunkIndex) ?? [];
+      list.push(d.fromChunkIndex);
+      map.set(d.toChunkIndex, list);
+    }
+    return map;
+  }
+
+  private labelMap(deps: ChunkDependency[]): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const d of deps) map.set(`${d.fromChunkIndex}->${d.toChunkIndex}`, d.label);
+    return map;
+  }
+
+  /**
+   * Expand a noun chunk into its full noun phrase by prepending chunks
+   * that modify it with 連体修飾 (の-phrases, 連体詞, relative clauses,
+   * adjectives), transitively. E.g. 私の + 友達が → "私の友達が",
+   * 山田さんが作った + ケーキを → "山田さんが作ったケーキを".
+   */
+  private expandNounPhrase(
+    morphemes: MorphemeToken[],
+    chunks: Chunk[],
+    deps: ChunkDependency[],
+    chunkIndex: number,
+  ): { text: string; morphemeIndices: number[] } {
+    const dependents = this.dependentsMap(deps);
+    const labels = this.labelMap(deps);
+    const included = new Set<number>([chunkIndex]);
+    const queue = [chunkIndex];
+    while (queue.length > 0) {
+      const target = queue.shift()!;
+      for (const dep of dependents.get(target) ?? []) {
+        if (included.has(dep)) continue;
+        if (labels.get(`${dep}->${target}`) === '連体修飾') {
+          included.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    const ordered = [...included].sort((a, b) => a - b);
+    const morphemeIndices = ordered.flatMap(ci => chunks[ci].morphemeIndices);
+    return {
+      text: ordered.map(ci => this.chunkSurface(morphemes, chunks[ci])).join(''),
+      morphemeIndices,
+    };
+  }
+
+  /**
+   * Text of a subordinate clause: the clause chunk plus every chunk that
+   * (transitively) depends on it, in original order.
+   * E.g. for 降ったから in "雨が強く降ったから" → "雨が強く降ったから".
+   */
+  private clauseText(
+    morphemes: MorphemeToken[],
+    chunks: Chunk[],
+    deps: ChunkDependency[],
+    chunkIndex: number,
+  ): { text: string; morphemeIndices: number[] } {
+    const dependents = this.dependentsMap(deps);
+    const included = new Set<number>([chunkIndex]);
+    const queue = [chunkIndex];
+    while (queue.length > 0) {
+      const target = queue.shift()!;
+      for (const dep of dependents.get(target) ?? []) {
+        if (!included.has(dep) && chunks[dep].sentenceIndex === chunks[chunkIndex].sentenceIndex) {
+          included.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    const ordered = [...included].sort((a, b) => a - b);
+    return {
+      text: ordered.map(ci => this.chunkSurface(morphemes, chunks[ci])).join(''),
+      morphemeIndices: ordered.flatMap(ci => chunks[ci].morphemeIndices),
+    };
+  }
+
+  private dedupe(elements: FiveW1HElement[]): FiveW1HElement[] {
+    const seen = new Set<string>();
+    return elements.filter(e => {
+      const key = `${e.category}:${e.text}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  // -----------------------------------------------------------------------
   // Chunk-based extraction (primary path, uses CaboCha bunsetsu output)
   // -----------------------------------------------------------------------
 
   /** 誰が: chunks marked with が/は/も (subject/topic particles) */
-  private extractWhoFromChunks(morphemes: MorphemeToken[], chunks: Chunk[]): FiveW1HElement[] {
+  private extractWhoFromChunks(
+    morphemes: MorphemeToken[], chunks: Chunk[], deps: ChunkDependency[],
+  ): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    for (const chunk of chunks) {
-      const func = chunk.funcIndex >= 0 ? morphemes[chunk.funcIndex] : null;
-      const funcSurface = func?.surface_form ?? '';
+    chunks.forEach((chunk, ci) => {
+      const trailing = this.parser.trailingParticle(morphemes, chunk);
       const head = morphemes[chunk.headIndex];
+      const s = trailing?.surface_form ?? '';
 
-      if (funcSurface === 'が' || funcSurface === 'は' || funcSurface === 'も') {
-        if (head.pos === '名詞' || head.pos === '代名詞') {
-          const confidence = funcSurface === 'が' ? 0.9 : 0.75;
-          elements.push({
-            category: 'who',
-            text: this.chunkSurface(morphemes, chunk),
-            morphemeIndices: chunk.morphemeIndices,
-            confidence,
-          });
-        }
-      } else if (this.isPersonNoun(head.surface_form)) {
+      if ((s === 'が' || s === 'は' || s === 'も') &&
+          trailing?.pos_detail_1 !== '接続助詞' &&
+          (head.pos === '名詞' || head.pos === '代名詞')) {
+        const confidence = s === 'が' ? 0.9 : s === 'は' ? 0.8 : 0.75;
+        const expanded = this.expandNounPhrase(morphemes, chunks, deps, ci);
         elements.push({
           category: 'who',
-          text: head.surface_form,
-          morphemeIndices: [chunk.headIndex],
-          confidence: 0.4,
+          text: expanded.text,
+          morphemeIndices: expanded.morphemeIndices,
+          confidence,
         });
       }
-    }
+    });
     return elements;
   }
 
-  /** 何を: verb chunks + chunks marked with を */
-  private extractWhatFromChunks(morphemes: MorphemeToken[], chunks: Chunk[]): FiveW1HElement[] {
+  /** 何を: を-marked chunks (expanded to full noun phrases) + root verbs */
+  private extractWhatFromChunks(
+    morphemes: MorphemeToken[], chunks: Chunk[], deps: ChunkDependency[],
+  ): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    for (const chunk of chunks) {
-      const func = chunk.funcIndex >= 0 ? morphemes[chunk.funcIndex] : null;
-      const funcSurface = func?.surface_form ?? '';
+    chunks.forEach((chunk, ci) => {
+      const trailing = this.parser.trailingParticle(morphemes, chunk);
       const head = morphemes[chunk.headIndex];
 
-      if (funcSurface === 'を') {
+      if (trailing?.surface_form === 'を') {
+        const expanded = this.expandNounPhrase(morphemes, chunks, deps, ci);
         elements.push({
           category: 'what',
-          text: this.chunkSurface(morphemes, chunk),
-          morphemeIndices: chunk.morphemeIndices,
+          text: expanded.text,
+          morphemeIndices: expanded.morphemeIndices,
           confidence: 0.85,
         });
-      } else if (head.pos === '動詞' && chunk.funcIndex === -1) {
+      } else if ((head.pos === '動詞' || head.pos === '形容詞' || head.pos === '形容動詞') &&
+                 chunk.link === -1) {
+        // The main predicate of the sentence (root chunk) expresses
+        // the action or state
         elements.push({
           category: 'what',
           text: head.basic_form,
@@ -102,7 +223,7 @@ export class FiveW1HAnalyzer {
           confidence: 0.7,
         });
       }
-    }
+    });
     return elements;
   }
 
@@ -111,19 +232,45 @@ export class FiveW1HAnalyzer {
     const elements: FiveW1HElement[] = [];
     for (const chunk of chunks) {
       const head = morphemes[chunk.headIndex];
-      if (this.isTimeExpression(head.surface_form)) {
+
+      if (head.pos === '副詞' && TIME_ADVERBS.has(head.surface_form)) {
+        elements.push({
+          category: 'when',
+          text: head.surface_form,
+          morphemeIndices: [chunk.headIndex],
+          confidence: 0.8,
+        });
+        continue;
+      }
+
+      // Numeric date/time: 数 + 年/月/日/時/分/秒 suffix inside the chunk
+      const hasDateSuffix = chunk.morphemeIndices.some((mi, k) => {
+        const m = morphemes[mi];
+        return m.pos === '名詞' && m.pos_detail_1 === '接尾' &&
+          ['年', '月', '日', '時', '分', '秒', '週間', '時間'].includes(m.surface_form) &&
+          k > 0;
+      });
+      if (hasDateSuffix) {
         elements.push({
           category: 'when',
           text: this.chunkSurface(morphemes, chunk),
           morphemeIndices: chunk.morphemeIndices,
           confidence: 0.9,
         });
-      } else if (head.pos === '副詞' && this.isTimeAdverb(head.surface_form)) {
+        continue;
+      }
+
+      if (head.pos === '名詞' &&
+          (head.pos_detail_1 === '副詞可能' || this.isTimeExpression(head.surface_form))) {
+        // A time noun marked with subject が is an argument, not a time
+        // adverbial ("勉強する時間がない" – 時間 is the subject)
+        const trailing = this.parser.trailingParticle(morphemes, chunk);
+        if (trailing?.surface_form === 'が') continue;
         elements.push({
           category: 'when',
-          text: head.surface_form,
-          morphemeIndices: [chunk.headIndex],
-          confidence: 0.8,
+          text: this.chunkSurface(morphemes, chunk),
+          morphemeIndices: chunk.morphemeIndices,
+          confidence: 0.9,
         });
       }
     }
@@ -134,241 +281,222 @@ export class FiveW1HAnalyzer {
   private extractWhereFromChunks(morphemes: MorphemeToken[], chunks: Chunk[]): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
     for (const chunk of chunks) {
-      const func = chunk.funcIndex >= 0 ? morphemes[chunk.funcIndex] : null;
-      const funcSurface = func?.surface_form ?? '';
+      const trailing = this.parser.trailingParticle(morphemes, chunk);
       const head = morphemes[chunk.headIndex];
+      const s = trailing?.surface_form ?? '';
 
-      const hasLocationParticle = ['に', 'で', 'へ', 'から'].includes(funcSurface);
-
-      if (hasLocationParticle && head.pos === '名詞') {
+      if (head.pos === '名詞' && head.pos_detail_1 === '固有名詞' && head.pos_detail_2 === '地域') {
         elements.push({
           category: 'where',
           text: this.chunkSurface(morphemes, chunk),
           morphemeIndices: chunk.morphemeIndices,
-          confidence: 0.8,
-        });
-      } else if (
-        head.pos === '名詞' &&
-        head.pos_detail_1 === '固有名詞' &&
-        head.pos_detail_2 === '地域'
-      ) {
-        elements.push({
-          category: 'where',
-          text: head.surface_form,
-          morphemeIndices: [chunk.headIndex],
           confidence: 0.9,
         });
+        continue;
+      }
+
+      if (head.pos !== '名詞') continue;
+      if (s === 'で' && trailing?.pos_detail_1 === '格助詞' && this.isPlaceNoun(head.surface_form)) {
+        elements.push({
+          category: 'where',
+          text: this.chunkSurface(morphemes, chunk),
+          morphemeIndices: chunk.morphemeIndices,
+          confidence: 0.85,
+        });
+      } else if ((s === 'に' || s === 'へ') &&
+                 head.pos_detail_1 !== '代名詞' &&
+                 (this.isPlaceNoun(head.surface_form) ||
+                  head.pos_detail_1 === '固有名詞' ||
+                  /(学校|会社|病院|駅|店|家|公園|図書館|食堂|空港|部屋|教室)/.test(head.surface_form))) {
+        // Destination/existence location. A plain person noun + に is a
+        // recipient (与格), not a place, and is excluded above.
+        elements.push({
+          category: 'where',
+          text: this.chunkSurface(morphemes, chunk),
+          morphemeIndices: chunk.morphemeIndices,
+          confidence: s === 'へ' ? 0.8 : 0.7,
+        });
+      } else if (s === 'で' && trailing?.pos_detail_1 === '格助詞') {
+        // Non-place noun + で is more likely a means/method (see How);
+        // still record it as a weak location candidate when it is a
+        // facility-like noun.
+        if (/(学校|会社|病院|駅|店|家|公園|図書館|食堂|空港)/.test(head.surface_form)) {
+          elements.push({
+            category: 'where',
+            text: this.chunkSurface(morphemes, chunk),
+            morphemeIndices: chunk.morphemeIndices,
+            confidence: 0.6,
+          });
+        }
       }
     }
     return elements;
   }
 
-  /** なぜ: chunks whose functional word is a reason marker */
-  private extractWhyFromChunks(morphemes: MorphemeToken[], chunks: Chunk[]): FiveW1HElement[] {
+  /** なぜ: subordinate clauses closed by reason/purpose markers */
+  private extractWhyFromChunks(
+    morphemes: MorphemeToken[], chunks: Chunk[], deps: ChunkDependency[],
+  ): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    for (const chunk of chunks) {
-      const func = chunk.funcIndex >= 0 ? morphemes[chunk.funcIndex] : null;
-      const funcSurface = func?.surface_form ?? '';
-      if (this.isReasonMarker(funcSurface)) {
+    chunks.forEach((chunk, ci) => {
+      const clause = this.parser.clauseParticle(morphemes, chunk);
+      const hasPurpose = chunk.morphemeIndices.some(
+        i => morphemes[i].surface_form === 'ため' || morphemes[i].surface_form === 'ために',
+      );
+      if ((clause && (clause.surface_form === 'から' || clause.surface_form === 'ので')) || hasPurpose) {
+        const expanded = this.clauseText(morphemes, chunks, deps, ci);
         elements.push({
           category: 'why',
+          text: expanded.text,
+          morphemeIndices: expanded.morphemeIndices,
+          confidence: 0.8,
+        });
+      }
+    });
+    return elements;
+  }
+
+  /** どのように: manner adverbs, continuative adjectives, instrumental で, によって, ながら */
+  private extractHowFromChunks(
+    morphemes: MorphemeToken[], chunks: Chunk[], deps: ChunkDependency[],
+  ): FiveW1HElement[] {
+    const elements: FiveW1HElement[] = [];
+    chunks.forEach((chunk, ci) => {
+      const trailing = this.parser.trailingParticle(morphemes, chunk);
+      const clause = this.parser.clauseParticle(morphemes, chunk);
+      const head = morphemes[chunk.headIndex];
+      const s = trailing?.surface_form ?? '';
+
+      if (chunk.morphemeIndices.some(i => ['によって', 'により', 'による'].includes(morphemes[i].surface_form))) {
+        elements.push({
+          category: 'how',
           text: this.chunkSurface(morphemes, chunk),
           morphemeIndices: chunk.morphemeIndices,
           confidence: 0.75,
         });
+        return;
       }
-    }
-    return elements;
-  }
 
-  /** どのように: manner adverb chunks + instrumental で chunks */
-  private extractHowFromChunks(morphemes: MorphemeToken[], chunks: Chunk[]): FiveW1HElement[] {
-    const elements: FiveW1HElement[] = [];
-    for (const chunk of chunks) {
-      const func = chunk.funcIndex >= 0 ? morphemes[chunk.funcIndex] : null;
-      const funcSurface = func?.surface_form ?? '';
-      const head = morphemes[chunk.headIndex];
+      if (clause && clause.surface_form === 'ながら') {
+        const expanded = this.clauseText(morphemes, chunks, deps, ci);
+        elements.push({
+          category: 'how',
+          text: expanded.text,
+          morphemeIndices: expanded.morphemeIndices,
+          confidence: 0.65,
+        });
+        return;
+      }
 
-      if (head.pos === '副詞' && this.isMannerAdverb(head.surface_form)) {
+      if (head.pos === '副詞' &&
+          !TIME_ADVERBS.has(head.surface_form) && !FREQUENCY_ADVERBS.has(head.surface_form)) {
         elements.push({
           category: 'how',
           text: head.surface_form,
           morphemeIndices: [chunk.headIndex],
-          confidence: 0.75,
+          confidence: 0.7,
         });
-      } else if (funcSurface === 'で' && head.pos === '名詞') {
+      } else if ((head.pos === '形容詞' || head.pos === '形容動詞') && !clause &&
+                 (head.conjugated_form === '連用形' || head.conjugated_form === '連用テ接続' ||
+                  chunk.morphemeIndices.some(i => morphemes[i].pos === '助動詞' && morphemes[i].conjugated_form === '連用形'))) {
+        // Continuative adjective/adverbial form: 美味しく, 静かに
+        // (chunks carrying a clause particle — 高くても — are subordinate
+        // clauses, not manner expressions, and are skipped)
         elements.push({
           category: 'how',
           text: this.chunkSurface(morphemes, chunk),
           morphemeIndices: chunk.morphemeIndices,
-          confidence: 0.6,
+          confidence: 0.7,
+        });
+      } else if (s === 'で' && trailing?.pos_detail_1 === '格助詞' && head.pos === '名詞' &&
+                 !this.isPlaceNoun(head.surface_form)) {
+        elements.push({
+          category: 'how',
+          text: this.chunkSurface(morphemes, chunk),
+          morphemeIndices: chunk.morphemeIndices,
+          confidence: 0.65,
         });
       }
-    }
+    });
     return elements;
   }
 
-  /** Return the concatenated surface forms of all morphemes in a chunk */
-  private chunkSurface(morphemes: MorphemeToken[], chunk: Chunk): string {
-    return chunk.morphemeIndices.map(i => morphemes[i].surface_form).join('');
+  private isPlaceNoun(surface: string): boolean {
+    return PLACE_HINTS.some(w => surface.includes(w));
   }
 
   // -----------------------------------------------------------------------
   // Morpheme-level fallback methods (legacy path)
   // -----------------------------------------------------------------------
 
-  /**
-   * Extract WHO elements (subjects, agents)
-   * 誰が: 主語や動作主を抽出
-   */
   private extractWho(morphemes: MorphemeToken[], dependencies: DependencyRelation[]): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    
     for (let i = 0; i < morphemes.length; i++) {
       const morpheme = morphemes[i];
-      
-      // 人名、代名詞、一般名詞（人を表すもの）
-      if ((morpheme.pos === '名詞' && 
-           (morpheme.pos_detail_1 === '固有名詞' || 
+      if ((morpheme.pos === '名詞' &&
+           (morpheme.pos_detail_1 === '固有名詞' ||
             morpheme.pos_detail_1 === '代名詞' ||
             this.isPersonNoun(morpheme.surface_form))) ||
           (morpheme.pos === '代名詞')) {
-        
-        // 主語マーカー「は」「が」が後続するかチェック
         const isSubject = this.hasSubjectMarker(morphemes, i);
         const confidence = isSubject ? 0.8 : 0.4;
-        
         if (confidence > 0.3) {
-          elements.push({
-            category: 'who',
-            text: morpheme.surface_form,
-            morphemeIndices: [i],
-            confidence
-          });
+          elements.push({ category: 'who', text: morpheme.surface_form, morphemeIndices: [i], confidence });
         }
       }
     }
-    
     return elements;
   }
 
-  /**
-   * Extract WHAT elements (objects, actions)
-   * 何を: 目的語や動作を抽出
-   */
   private extractWhat(morphemes: MorphemeToken[], dependencies: DependencyRelation[]): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    
     for (let i = 0; i < morphemes.length; i++) {
       const morpheme = morphemes[i];
-      
-      // 動詞（動作）
       if (morpheme.pos === '動詞') {
-        elements.push({
-          category: 'what',
-          text: morpheme.basic_form,
-          morphemeIndices: [i],
-          confidence: 0.7
-        });
+        elements.push({ category: 'what', text: morpheme.basic_form, morphemeIndices: [i], confidence: 0.7 });
       }
-      
-      // 目的語（「を」マーカーを持つ名詞）
       if (morpheme.pos === '名詞' && this.hasObjectMarker(morphemes, i)) {
-        elements.push({
-          category: 'what',
-          text: morpheme.surface_form,
-          morphemeIndices: [i],
-          confidence: 0.8
-        });
+        elements.push({ category: 'what', text: morpheme.surface_form, morphemeIndices: [i], confidence: 0.8 });
       }
     }
-    
     return elements;
   }
 
-  /**
-   * Extract WHEN elements (time expressions)
-   * いつ: 時間表現を抽出
-   */
   private extractWhen(morphemes: MorphemeToken[], dependencies: DependencyRelation[]): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    
     for (let i = 0; i < morphemes.length; i++) {
       const morpheme = morphemes[i];
-      
-      // 時間を表す名詞
       if (morpheme.pos === '名詞' && this.isTimeExpression(morpheme.surface_form)) {
-        elements.push({
-          category: 'when',
-          text: morpheme.surface_form,
-          morphemeIndices: [i],
-          confidence: 0.9
-        });
+        elements.push({ category: 'when', text: morpheme.surface_form, morphemeIndices: [i], confidence: 0.9 });
       }
-      
-      // 副詞（時間的な副詞）
       if (morpheme.pos === '副詞' && this.isTimeAdverb(morpheme.surface_form)) {
-        elements.push({
-          category: 'when',
-          text: morpheme.surface_form,
-          morphemeIndices: [i],
-          confidence: 0.8
-        });
+        elements.push({ category: 'when', text: morpheme.surface_form, morphemeIndices: [i], confidence: 0.8 });
       }
     }
-    
     return elements;
   }
 
-  /**
-   * Extract WHERE elements (location expressions)
-   * どこで: 場所表現を抽出
-   */
   private extractWhere(morphemes: MorphemeToken[], dependencies: DependencyRelation[]): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    
     for (let i = 0; i < morphemes.length; i++) {
       const morpheme = morphemes[i];
-      
-      // 場所を表す名詞 + 「で」「に」「から」
       if (morpheme.pos === '名詞' && this.hasLocationMarker(morphemes, i)) {
-        elements.push({
-          category: 'where',
-          text: morpheme.surface_form,
-          morphemeIndices: [i],
-          confidence: 0.8
-        });
+        elements.push({ category: 'where', text: morpheme.surface_form, morphemeIndices: [i], confidence: 0.8 });
       }
-      
-      // 地名（固有名詞）
-      if (morpheme.pos === '名詞' && 
-          morpheme.pos_detail_1 === '固有名詞' && 
+      if (morpheme.pos === '名詞' &&
+          morpheme.pos_detail_1 === '固有名詞' &&
           morpheme.pos_detail_2 === '地域') {
-        elements.push({
-          category: 'where',
-          text: morpheme.surface_form,
-          morphemeIndices: [i],
-          confidence: 0.9
-        });
+        elements.push({ category: 'where', text: morpheme.surface_form, morphemeIndices: [i], confidence: 0.9 });
       }
     }
-    
     return elements;
   }
 
-  /**
-   * Extract WHY elements (reason, purpose)
-   * なぜ: 理由・目的を抽出
-   */
   private extractWhy(morphemes: MorphemeToken[], dependencies: DependencyRelation[]): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    
     for (let i = 0; i < morphemes.length; i++) {
       const morpheme = morphemes[i];
-      
-      // 理由を表す接続助詞「ので」「から」「ため」
       if (morpheme.pos === '助詞' && this.isReasonMarker(morpheme.surface_form)) {
-        // 前の語句を理由として抽出
         const reasonText = this.extractReasonPhrase(morphemes, i);
         if (reasonText) {
           elements.push({
@@ -380,41 +508,20 @@ export class FiveW1HAnalyzer {
         }
       }
     }
-    
     return elements;
   }
 
-  /**
-   * Extract HOW elements (method, manner)
-   * どのように: 方法・様態を抽出
-   */
   private extractHow(morphemes: MorphemeToken[], dependencies: DependencyRelation[]): FiveW1HElement[] {
     const elements: FiveW1HElement[] = [];
-    
     for (let i = 0; i < morphemes.length; i++) {
       const morpheme = morphemes[i];
-      
-      // 様態副詞
       if (morpheme.pos === '副詞' && this.isMannerAdverb(morpheme.surface_form)) {
-        elements.push({
-          category: 'how',
-          text: morpheme.surface_form,
-          morphemeIndices: [i],
-          confidence: 0.7
-        });
+        elements.push({ category: 'how', text: morpheme.surface_form, morphemeIndices: [i], confidence: 0.7 });
       }
-      
-      // 手段・方法を表す「で」「により」「によって」
       if (morpheme.pos === '名詞' && this.hasMethodMarker(morphemes, i)) {
-        elements.push({
-          category: 'how',
-          text: morpheme.surface_form,
-          morphemeIndices: [i],
-          confidence: 0.6
-        });
+        elements.push({ category: 'how', text: morpheme.surface_form, morphemeIndices: [i], confidence: 0.6 });
       }
     }
-    
     return elements;
   }
 
@@ -458,13 +565,17 @@ export class FiveW1HAnalyzer {
   }
 
   private isTimeExpression(surface: string): boolean {
-    const timeWords = ['今日', '昨日', '明日', '今', 'いま', '朝', '昼', '夜', '時', '分', '秒', '年', '月', '日', '曜日'];
-    return timeWords.some(word => surface.includes(word));
+    // Prefix match only for distinctive multi-character expressions and
+    // exact match for single characters, so 日本語/朝日 are not "time".
+    const prefixes = ['今日', '昨日', '明日', '明後日', '一昨日', '今朝', '今晩',
+      '毎朝', '毎晩', '毎年', '去年', '今年', '来年', '先週', '今週', '来週',
+      '先月', '今月', '来月', '午前', '午後', '夕方'];
+    const exact = new Set(['朝', '昼', '夜', '晩', '今', 'いま', '時間', '曜日']);
+    return exact.has(surface) || prefixes.some(w => surface.startsWith(w));
   }
 
   private isTimeAdverb(surface: string): boolean {
-    const timeAdverbs = ['いつも', 'たまに', 'よく', 'すぐ', 'もう', 'まだ', 'さっき', 'これから'];
-    return timeAdverbs.includes(surface);
+    return TIME_ADVERBS.has(surface);
   }
 
   private isReasonMarker(surface: string): boolean {
@@ -477,7 +588,6 @@ export class FiveW1HAnalyzer {
   }
 
   private extractReasonPhrase(morphemes: MorphemeToken[], reasonMarkerIndex: number): string | null {
-    // 簡単な実装：理由マーカーの直前の語を抽出
     if (reasonMarkerIndex > 0) {
       return morphemes[reasonMarkerIndex - 1].surface_form;
     }
@@ -485,7 +595,6 @@ export class FiveW1HAnalyzer {
   }
 
   private getReasonIndices(morphemes: MorphemeToken[], reasonMarkerIndex: number): number[] {
-    // 簡単な実装：理由マーカーの直前の語のインデックス
     if (reasonMarkerIndex > 0) {
       return [reasonMarkerIndex - 1, reasonMarkerIndex];
     }

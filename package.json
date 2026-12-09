@@ -7,7 +7,8 @@
     "dev": "next dev --turbopack",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "tsc --ignoreConfig app/types.ts app/dependency-parser.ts app/five-w1h-analyzer.ts app/exporters.ts --module commonjs --target es2022 --moduleResolution node16 --module node16 --skipLibCheck --outDir .test-build && node --test tests/parser.test.mjs; status=$?; rm -rf .test-build; exit $status"
   },
   "dependencies": {
     "@types/d3": "^7.4.3",
