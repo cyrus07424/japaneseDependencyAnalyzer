@@ -22,8 +22,10 @@ export interface DependencyRelation {
 // Types for bunsetsu (文節) chunks - CaboCha style
 export interface Chunk {
   morphemeIndices: number[];  // この文節に属する形態素のインデックス
-  headIndex: number;          // 自立語（主辞）の形態素インデックス
-  funcIndex: number;          // 機能語（助詞/助動詞）の形態素インデックス (-1 if none)
+  headIndex: number;          // 自立語（主辞）の形態素インデックス (CaboChaの主辞)
+  funcIndex: number;          // 主辞直後の最初の機能語の形態素インデックス (-1 if none, CaboChaの機能語)
+  particleIndex: number;      // 文節内の最後の助詞の形態素インデックス (-1 if none)。格関係の判定に使う
+  sentenceIndex: number;      // この文節が属する文のインデックス (0-based)
   link: number;               // 係り先の文節インデックス (-1 = root)
 }
 
@@ -32,6 +34,14 @@ export interface ChunkDependency {
   fromChunkIndex: number;   // 係り元の文節インデックス
   toChunkIndex: number;     // 係り先の文節インデックス
   label: string;            // 関係ラベル
+}
+
+// One sentence of the input document
+export interface SentenceInfo {
+  index: number;              // 文インデックス (0-based)
+  text: string;               // 文の表層文字列
+  morphemeIndices: number[];  // この文に属する形態素のインデックス
+  chunkIndices: number[];     // この文に属する文節のインデックス
 }
 
 // Types for 5W1H analysis
@@ -56,5 +66,6 @@ export interface AnalysisResult {
   chunks: Chunk[];
   dependencies: DependencyRelation[];
   chunkDependencies: ChunkDependency[];
+  sentences: SentenceInfo[];
   fiveW1H?: FiveW1HResult;
 }

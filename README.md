@@ -5,9 +5,11 @@ A web-based tool for performing morphological analysis and dependency parsing on
 ## Features (機能)
 
 - **Morphological Analysis (形態素解析)**: Break down Japanese text into individual morphemes with detailed grammatical information using kuromoji.js with IPAdic dictionary
-- **Dependency Parsing (係り受け解析)**: Analyze grammatical dependencies between morphemes using CaboCha-inspired logic
-- **5W1H Extraction (5W1H抽出)**: Extract Who, What, When, Where, Why, and How elements from the text with confidence scores
-- **Visual Graph (グラフ表示)**: Interactive dependency relationship visualization using D3.js
+- **Dependency Parsing (係り受け解析)**: Analyze grammatical dependencies between bunsetsu (文節) using CaboCha-inspired logic — sentence splitting, compound-noun chunking, and clause-aware head selection (relative clauses, subordinate clauses, quotation, coordination)
+- **Multi-sentence Documents (複数文対応)**: Documents are split into sentences first; dependencies never cross sentence boundaries and each sentence has its own root, like real CaboCha output
+- **5W1H Extraction (5W1H抽出)**: Extract Who, What, When, Where, Why, and How elements from the text with confidence scores. Noun phrases are expanded through adnominal modifiers (の-phrases and relative clauses) and reason clauses are extracted in full
+- **Export (出力形式)**: Copy/download the result in **CaboCha format** (`-f1` style), **CoNLL-U** (Universal Dependencies), or JSON
+- **Visual Graph (グラフ表示)**: Interactive dependency relationship visualization using D3.js, one graph per sentence
 - **Real-time Analysis (リアルタイム解析)**: Instant analysis results as you type
 
 ## Technology Stack
@@ -70,12 +72,30 @@ npm start
 - Reading (読み): Phonetic reading
 
 ### Dependency Analysis
-The tool identifies various types of grammatical relationships:
-- **格関係 (Case Relations)**: Relationships involving particles
-- **連体修飾 (Adnominal Modification)**: Adjective-noun modifications
-- **連用修飾 (Adverbial Modification)**: Adverb-verb modifications
-- **述語関係 (Predicate Relations)**: Verb-auxiliary relationships
-- **依存関係 (General Dependencies)**: Other grammatical dependencies
+The parser follows CaboCha's two-stage design (bunsetsu segmentation, then
+dependency resolution), with rules that use IPAdic sub-categories to
+disambiguate particles — e.g. が (格助詞 subject vs 接続助詞 adversative),
+と (引用 quotation / 並立助詞 parallel / 接続助詞 conditional), から
+(格助詞 source vs 接続助詞 reason), で (格助詞 place/means vs 接続助詞).
+
+Key rules:
+- **格関係 (Case Relations)**: Case chunks attach to the nearest following predicate, which makes relative-clause subjects resolve correctly (`私が買った本は…` — 私が→買った)
+- **主題 (Topic)**: は-chunks attach to the main predicate of the sentence (`僕は彼が来ると思う` — 僕は→思う)
+- **連体修飾 (Adnominal Modification)**: Attributive predicates (relative clauses), の-phrases, adjectives and demonstratives attach to the following noun
+- **従属節 (Subordinate Clauses)**: Clauses closed by から/ので (理由), けど/のに (逆接), と/ば/たら (条件), ても (譲歩) attach to the main predicate; て-form chains attach to the next predicate
+- **並立・共同 (Coordination)**: 犬と→猫が (parallel list), while comitative 友達と (with a friend) attaches to the main predicate
+- **引用 (Quotation)**: Quotative と attaches to a following speech/thought verb (言う・思う・聞く…) when one is present
+
+Chunking follows CaboCha/KNP conventions: adjacent content nouns form one
+compound-noun chunk (`係り受け解析ツール`), サ変名詞+する forms one verbal
+chunk (`改善する`), prefixes (お/ご) glue to the following word, and 連体詞
+(この/大きな) opens its own chunk.
+
+### Known limitations
+- The parser is rule-based (CaboCha itself uses a learned SVM model), so
+  genuinely ambiguous cases — e.g. some 並立 vs 共同 readings of と, or
+  deeply nested relative clauses — can still be resolved incorrectly.
+- Zero pronouns (omitted subjects/objects) are not recovered.
 
 ## Example
 
@@ -100,18 +120,27 @@ The tool will:
 - `npm run build` - Build for production
 - `npm run start` - Start production server
 - `npm run lint` - Run ESLint
+- `npm test` - Run the parser test suite (bunsetsu segmentation, dependency
+  resolution, 5W1H extraction, exporters). Test fixtures reproduce actual
+  kuromoji/IPAdic output. The test script compiles the analysis modules
+  with `tsc` into `.test-build/` (git-ignored) and runs Node's built-in
+  test runner against them.
 
 ### Project Structure
 
 ```
 app/
 ├── analyzer.tsx           # Main analyzer component
-├── dependency-parser.ts   # Dependency analysis logic
+├── dependency-parser.ts   # Sentence splitting, bunsetsu segmentation, dependency analysis
+├── exporters.ts           # CaboCha format / CoNLL-U exporters
+├── five-w1h-analyzer.ts   # 5W1H extraction
 ├── kuromoji-analyzer.ts   # Kuromoji-based morphological analysis engine
 ├── types.ts              # TypeScript type definitions
 ├── layout.tsx            # App layout
 ├── page.tsx              # Main page
 └── globals.css           # Global styles
+tests/
+└── parser.test.mjs        # Parser / 5W1H / exporter tests
 ```
 
 ## License
